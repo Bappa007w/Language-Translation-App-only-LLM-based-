@@ -169,18 +169,135 @@ class TranslationApp:
                 self.status_label.config(text="Ready")
                 return
 
-            # Try direct model first
-            model_name = self.get_model_name(src_lang, tgt_lang)
-            try:
-                model, tokenizer = self.load_model(model_name)
-                self.status_label.config(text="Translating (direct)...")
+            # Known model mappings for direct translation vs NLLB fallback
+            known_mappings = {
+                ("en", "hi"): "direct",  # Helsinki-NLP/opus-mt-en-hi exists
+                ("hi", "en"): "direct",  # Helsinki-NLP/opus-mt-hi-en exists
+                ("bn", "en"): "direct",  # Helsinki-NLP/opus-mt-bn-en exists
+                ("en", "bn"): "nllb",    # Use NLLB directly - Helsinki model doesn't exist
+                ("hi", "bn"): "chain",   # Try chain via English
+                ("bn", "hi"): "chain"    # Try chain via English
+            }
+
+            translation_strategy = known_mappings.get((src_lang, tgt_lang), "nllb")
+            
+            if translation_strategy == "nllb":
+                # Go straight to NLLB for known missing pairs
+                try:
+                    from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+                except Exception:
+                    raise Exception("Failed to import transformers. Please install it with: pip install transformers")
+
+                nllb_model = "facebook/nllb-200-distilled-600M"
+                self.status_label.config(text="Loading NLLB model (first run may be slow)...")
                 self.root.update()
 
-                inputs = tokenizer(input_text, return_tensors="pt", padding=True, truncation=True)
-                translated = model.generate(**inputs)
-                translated_text = tokenizer.decode(translated[0], skip_special_tokens=True)
+                try:
+                    tokenizer_n = AutoTokenizer.from_pretrained(nllb_model)
+                    model_n = AutoModelForSeq2SeqLM.from_pretrained(nllb_model)
+                except Exception as e_nload:
+                    raise Exception(f"Failed to load NLLB model: {e_nload}")
 
-            except Exception as direct_err:
+                # Map languages to NLLB codes
+                nllb_lang_map = {
+                    "en": "eng_Latn",
+                    "hi": "hin_Deva",
+                    "bn": "ben_Beng",
+                }
+
+                src_code = nllb_lang_map.get(src_lang)
+                tgt_code = nllb_lang_map.get(tgt_lang)
+
+                if not src_code or not tgt_code:
+                    raise Exception(f"NLLB doesn't support language pair {src_lang}->{tgt_lang}")
+
+                try:
+                    # NLLB requires the target language as a prefix in the input
+                    inputs_n = tokenizer_n(text=input_text, return_tensors="pt", padding=True, truncation=True)
+                    # Set target language by prepending it to the input
+                    translated = model_n.generate(
+                        **inputs_n,
+                        forced_bos_token_id=tokenizer_n.convert_tokens_to_ids(tgt_code),
+                        max_length=512
+                    )
+                    translated_text = tokenizer_n.decode(translated[0], skip_special_tokens=True)
+                except Exception as e_nllb:
+                    raise Exception(f"NLLB translation failed: {e_nllb}")
+
+            elif translation_strategy == "chain":
+                # Use chained translation via English
+                self.status_label.config(text="Using chained translation via English...")
+                self.root.update()
+                
+                try:
+                    # First hop: src -> en
+                    model1, tokenizer1 = self.load_model(self.get_model_name(src_lang, "en"))
+                    inputs1 = tokenizer1(input_text, return_tensors="pt", padding=True, truncation=True)
+                    inter = model1.generate(**inputs1)
+                    inter_text = tokenizer1.decode(inter[0], skip_special_tokens=True)
+
+                    # Second hop: en -> tgt
+                    model2, tokenizer2 = self.load_model(self.get_model_name("en", tgt_lang))
+                    inputs2 = tokenizer2(inter_text, return_tensors="pt", padding=True, truncation=True)
+                    translated = model2.generate(**inputs2)
+                    translated_text = tokenizer2.decode(translated[0], skip_special_tokens=True)
+                except Exception as e:
+                    raise Exception(f"Chained translation failed: {e}")
+
+            else:  # direct translation
+                # Try direct model
+                model_name = self.get_model_name(src_lang, tgt_lang)
+                try:
+                    model, tokenizer = self.load_model(model_name)
+                    self.status_label.config(text="Translating (direct)...")
+                    self.root.update()
+
+                    inputs = tokenizer(input_text, return_tensors="pt", padding=True, truncation=True)
+                    translated = model.generate(**inputs)
+                    translated_text = tokenizer.decode(translated[0], skip_special_tokens=True)
+
+                except Exception as direct_err:
+                    # If direct model fails unexpectedly, try NLLB as last resort
+                    try:
+                        from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+                    except Exception:
+                        raise direct_err  # Re-raise original error if we can't even import transformers
+
+                    nllb_model = "facebook/nllb-200-distilled-600M"
+                    self.status_label.config(text="Direct model failed, trying NLLB fallback...")
+                    self.root.update()
+
+                    try:
+                        tokenizer_n = AutoTokenizer.from_pretrained(nllb_model)
+                        model_n = AutoModelForSeq2SeqLM.from_pretrained(nllb_model)
+                    except Exception as e_nload:
+                        raise Exception(f"Both direct model and NLLB fallback failed. Direct error: {direct_err}. NLLB error: {e_nload}")
+
+                    # Map languages to NLLB codes
+                    nllb_lang_map = {
+                        "en": "eng_Latn",
+                        "hi": "hin_Deva",
+                        "bn": "ben_Beng",
+                    }
+
+                    src_code = nllb_lang_map.get(src_lang)
+                    tgt_code = nllb_lang_map.get(tgt_lang)
+
+                    if not src_code or not tgt_code:
+                        raise direct_err  # Re-raise original error if languages aren't supported by NLLB
+
+                    try:
+                        # NLLB requires the target language as a prefix in the input
+                        inputs_n = tokenizer_n(text=input_text, return_tensors="pt", padding=True, truncation=True)
+                        # Set target language by prepending it to the input
+                        translated = model_n.generate(
+                            **inputs_n,
+                            forced_bos_token_id=tokenizer_n.convert_tokens_to_ids(tgt_code),
+                            max_length=512
+                        )
+                        translated_text = tokenizer_n.decode(translated[0], skip_special_tokens=True)
+                    except Exception as e_gen:
+                        raise Exception(f"Both direct model and NLLB fallback failed. Direct error: {direct_err}. NLLB generation error: {e_gen}")
                 # If direct model missing on HF, attempt chained translation via English when possible.
                 err_msg = str(direct_err)
                 # Check for the common HF "not a local folder and is not a valid model identifier" message
